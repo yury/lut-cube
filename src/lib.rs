@@ -6,6 +6,8 @@ pub use cube::Cube;
 mod lut;
 pub use lut::{Lut, Meta, ParseLimits};
 
+mod sample;
+
 #[cfg(test)]
 mod tests {
     use std::fs::File;
@@ -190,6 +192,70 @@ mod tests {
                 let source = format!("{directive} {size}\n0 0 0\n");
                 assert!(Lut::parse(&mut source.as_bytes()).is_err(), "{source}");
             }
+        }
+    }
+
+    #[test]
+    fn blackmagic_title_is_a_header() {
+        let table = "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        for (header, title) in [
+            ("BMD_TITLE \"Gen 5\"\n", "\"Gen 5\""),
+            ("BMD_TITLE a\nTITLE b\n", "b"),
+            ("TITLE b\nBMD_TITLE a\n", "b"),
+        ] {
+            let source = format!("{header}\nLUT_3D_SIZE 2\n{table}");
+            let lut = Lut::parse(&mut source.as_bytes()).unwrap();
+            assert_eq!(lut.title(), Some(title));
+            assert_eq!(lut.cube().raw().len(), 24);
+            let meta = Lut::parse_meta(&mut source.as_bytes()).unwrap();
+            assert_eq!(lut.meta(), &meta);
+        }
+    }
+
+    #[test]
+    fn accepts_runs_of_blanks() {
+        let source =
+            b"DOMAIN_MIN  0 \t0  0\r\nLUT_1D_SIZE \t3\r\nLUT_1D_INPUT_RANGE  0 \t2\r\n\r\n\
+            0.0 \t0.25 \t0.5 \t\r\n1e-1 \t0.25  0.5 \r\n\t1  1\t\t1\r\n";
+        let lut = Lut::parse(&mut &source[..]).unwrap();
+        assert_eq!(lut.domain_min(), Some(&[0.0; 3]));
+        assert_eq!(lut.cube().input_range(), Some(&(0.0..=2.0)));
+        assert_eq!(
+            lut.cube().raw(),
+            &[0.0, 0.25, 0.5, 0.1, 0.25, 0.5, 1.0, 1.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn samples_do_not_depend_on_buffer_boundaries() {
+        let source = b"LUT_1D_SIZE 2\nLUT_3D_SIZE 2\n0 0 0\n# shaper\n1 1 1\n\
+            0.125 0 0\n1 0 0\n\n0 1e0 0\nignored\n1 1 0\n# cube\n0 0 1\n-1 0 1\n0 1 1\n1 1 0.75\nrest";
+        let whole = Lut::parse(&mut &source[..]).unwrap();
+        assert_eq!(whole.comments(), "# shaper\n# cube");
+        assert_eq!(whole.cube().raw()[..3], [0.125, 0.0, 0.0]);
+        assert_eq!(whole.cube().raw()[21..], [1.0, 1.0, 0.75]);
+        for capacity in 1..source.len() {
+            let mut reader = std::io::BufReader::with_capacity(capacity, &source[..]);
+            let lut = Lut::parse(&mut reader).unwrap();
+            assert_eq!(lut.meta(), whole.meta());
+            assert_eq!(lut.cube().raw(), whole.cube().raw());
+            assert_eq!(lut.shaper().unwrap().raw(), whole.shaper().unwrap().raw());
+            let mut rest = String::new();
+            std::io::Read::read_to_string(&mut reader, &mut rest).unwrap();
+            assert_eq!(rest, "rest");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_or_missing_samples() {
+        for samples in [
+            "0 0 0\n0 0\n",
+            "0 0 0\n0 0 0 0\n",
+            "0 0 0\n0 x 0\n",
+            "0 0 0\n",
+        ] {
+            let source = format!("LUT_1D_SIZE 2\n{samples}");
+            assert!(Lut::parse(&mut source.as_bytes()).is_err(), "{samples:?}");
         }
     }
 

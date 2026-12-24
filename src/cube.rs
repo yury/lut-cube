@@ -7,8 +7,8 @@ pub struct Cube {
     pub(crate) rgbs: Box<[f32]>,
 }
 
-pub(crate) fn parse_input_range(s: &str, delimiter: &[char]) -> crate::Result<InputRange> {
-    let Some((min, max)) = s.split_once(delimiter) else {
+pub(crate) fn parse_input_range(s: &str) -> crate::Result<InputRange> {
+    let Some((min, max)) = crate::lut::split_token(s) else {
         return Err("invalid input range".into());
     };
     Ok(min.parse()?..=max.parse()?)

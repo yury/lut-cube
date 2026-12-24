@@ -1,6 +1,73 @@
 use std::io::{self, BufRead};
 
-use crate::{Cube, Result, cube};
+use crate::{Cube, Result, cube, sample};
+
+const BLANKS: [char; 2] = [' ', '\t'];
+
+/// Splits off the first token, skipping any run of blanks after it.
+pub(crate) fn split_token(s: &str) -> Option<(&str, &str)> {
+    let (token, rest) = s.split_once(BLANKS)?;
+    Some((token, rest.trim_start_matches(BLANKS)))
+}
+
+fn parse_rgb(s: &str) -> Result<[f32; 3]> {
+    let mut tokens = s.split(BLANKS).filter(|token| !token.is_empty());
+    let (Some(r), Some(g), Some(b), None) =
+        (tokens.next(), tokens.next(), tokens.next(), tokens.next())
+    else {
+        return Err(format!("invalid rgb in line: {s}").into());
+    };
+    Ok([r.parse()?, g.parse()?, b.parse()?])
+}
+
+fn read_line(reader: &mut impl BufRead, line: &mut String) -> Result<()> {
+    line.clear();
+    if reader.read_line(line)? == 0 {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+    }
+    Ok(())
+}
+
+/// Fills `rgbs` from `len` on, leaving the reader right after the last sample line.
+fn read_samples(
+    reader: &mut impl BufRead,
+    rgbs: &mut [f32],
+    mut len: usize,
+    line: &mut String,
+    meta: &mut Meta,
+) -> Result<()> {
+    while len < rgbs.len() {
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let mut pos = 0;
+        while len < rgbs.len() {
+            let Some((rgb, next)) = sample::line(buf, pos) else {
+                break;
+            };
+            rgbs[len..len + 3].copy_from_slice(&rgb);
+            len += 3;
+            pos = next;
+        }
+        reader.consume(pos);
+        if len == rgbs.len() {
+            break;
+        }
+
+        // Comments, unusual numbers, and lines crossing the end of the buffer.
+        read_line(reader, line)?;
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') {
+            meta.parse_line(s)?;
+        } else if s.contains(BLANKS) {
+            rgbs[len..len + 3].copy_from_slice(&parse_rgb(s)?);
+            len += 3;
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Meta {
@@ -48,39 +115,6 @@ pub struct Lut {
     shaper: Option<Cube>,
 }
 
-struct Collector {
-    cube: Option<Cube>,
-    len: usize,
-    capacity: usize,
-}
-
-impl Collector {
-    pub fn with_cube(cube: Cube) -> Self {
-        let capacity = cube.r_len();
-        Self {
-            cube: Some(cube),
-            len: 0,
-            capacity,
-        }
-    }
-
-    #[inline]
-    fn push<const N: usize>(&mut self, rgb: &[f32; N]) -> Result<Option<Box<Cube>>> {
-        let Some(cube) = self.cube.as_mut() else {
-            return Err("Cube is full".into());
-        };
-        let len = self.len;
-        let next = len + N;
-        cube.rgbs[len..next].copy_from_slice(rgb);
-        self.len = next;
-        if next == self.capacity {
-            Ok(Some(Box::new(self.cube.take().unwrap())))
-        } else {
-            Ok(None)
-        }
-    }
-}
-
 impl Meta {
     /// The size declared by `LUT_3D_SIZE`, or `None` for a 1D-only LUT.
     pub fn size(&self) -> Option<u16> {
@@ -111,7 +145,7 @@ impl Meta {
         self.domain_max.as_ref()
     }
 
-    fn parse_line(&mut self, s: &str, delimiter: &[char]) -> Result<bool> {
+    fn parse_line(&mut self, s: &str) -> Result<bool> {
         if s.is_empty() {
             return Ok(true);
         }
@@ -122,21 +156,19 @@ impl Meta {
             self.comments.push_str(s);
             return Ok(true);
         }
-        let Some((key, value)) = s.split_once(delimiter) else {
+        let Some((key, value)) = split_token(s) else {
             return Ok(false);
         };
         match key {
             "TITLE" => self.title = Some(value.to_owned()),
+            // Blackmagic's own LUTs use this instead of TITLE
+            "BMD_TITLE" => {
+                self.title.get_or_insert_with(|| value.to_owned());
+            }
             "LUT_IN_VIDEO_RANGE" => self.in_video_range = true,
             "LUT_OUT_VIDEO_RANGE" => self.out_video_range = true,
             "DOMAIN_MIN" | "DOMAIN_MAX" => {
-                let Some((r, gb)) = value.split_once(delimiter) else {
-                    return Err(format!("invalid rgb in line: {s}").into());
-                };
-                let Some((g, b)) = gb.split_once(delimiter) else {
-                    return Err(format!("invalid rgb in line: {s}").into());
-                };
-                let rgb = [r.parse()?, g.parse()?, b.parse()?];
+                let rgb = parse_rgb(value)?;
                 if key == "DOMAIN_MIN" {
                     self.domain_min = Some(rgb);
                 } else {
@@ -192,20 +224,19 @@ impl Lut {
     pub fn parse_meta(reader: &mut impl BufRead) -> Result<Meta> {
         let mut meta = Meta::default();
         let mut line = String::with_capacity(100);
-        let delimiter = &[' ', '\t'];
         loop {
             line.clear();
             if reader.read_line(&mut line)? == 0 {
                 return Ok(meta);
             }
             let s = line.trim();
-            if meta.parse_line(s, delimiter)? {
+            if meta.parse_line(s)? {
                 continue;
             }
-            let key = s.split_once(delimiter).map_or(s, |(key, _)| key);
+            let key = split_token(s).map_or(s, |(key, _)| key);
             match key {
                 "LUT_3D_SIZE" => {
-                    let (_, value) = s.split_once(delimiter).ok_or("missing LUT_3D_SIZE value")?;
+                    let (_, value) = split_token(s).ok_or("missing LUT_3D_SIZE value")?;
                     meta.size = Some(value.parse()?);
                 }
                 "LUT_1D_SIZE" | "LUT_1D_INPUT_RANGE" | "LUT_3D_INPUT_RANGE" => {}
@@ -225,56 +256,22 @@ impl Lut {
     /// Table sizes must be at least 2; setting a limit to 0 disallows that dimension.
     /// Metadata-only parsing remains unrestricted because it does not allocate tables.
     pub fn parse_with_limits(reader: &mut impl BufRead, limits: ParseLimits) -> Result<Self> {
-        let mut rgb = [0.0f32; 3];
         let mut meta = Meta::default();
         let mut possible_shaper = false;
         let mut cube: Option<Cube> = None;
         let mut shaper: Option<Cube> = None;
-        let mut collector: Option<Collector> = None;
-        let delimiter = &[' ', '\t'];
 
         let mut line = String::with_capacity(100);
-        loop {
-            line.clear();
-            if reader.read_line(&mut line)? == 0 {
-                Err(io::Error::from(io::ErrorKind::UnexpectedEof))?;
-            }
+        let first = loop {
+            read_line(reader, &mut line)?;
             // remove '\n' and spaces at the end and start
             let s = line.trim();
-            if (s.is_empty() || s.starts_with('#') || collector.is_none())
-                && meta.parse_line(s, delimiter)?
-            {
+            if meta.parse_line(s)? {
                 continue;
             }
-
-            let Some((a, b)) = s.split_once(delimiter) else {
+            let Some((a, b)) = split_token(s) else {
                 continue;
             };
-
-            if let Some(coll) = collector.as_mut() {
-                let Some((g, b)) = b.split_once(delimiter) else {
-                    return Err(format!("invalid rgb in line: {line}").into());
-                };
-
-                rgb[0] = a.parse()?;
-                rgb[1] = g.parse()?;
-                rgb[2] = b.parse()?;
-
-                if let Some(completed_cube) = coll.push(&rgb)? {
-                    if let Some(cube) = cube.take() {
-                        shaper = Some(*completed_cube);
-                        collector = Some(Collector::with_cube(cube));
-                    } else {
-                        return Ok(Self {
-                            meta,
-                            cube: *completed_cube,
-                            shaper,
-                        });
-                    };
-                }
-                continue;
-            }
-
             match a {
                 "LUT_1D_SIZE" if possible_shaper => {
                     let size = ParseLimits::size(b, limits.max_1d_size, a)?;
@@ -298,29 +295,22 @@ impl Lut {
                     let Some(c) = cube.as_mut() else {
                         return Err(format!("Unexpected input range: {line}").into());
                     };
-                    c.set_input_range(Some(cube::parse_input_range(b, delimiter)?));
+                    c.set_input_range(Some(cube::parse_input_range(b)?));
                 }
-                r => {
-                    let Some((g, b)) = b.split_once(delimiter) else {
-                        return Err(format!("invalid rgb in line: {line}").into());
-                    };
-
-                    rgb[0] = r.parse()?;
-                    rgb[1] = g.parse()?;
-                    rgb[2] = b.parse()?;
-
-                    let mut coll = if let Some(shaper) = shaper.take() {
-                        Collector::with_cube(shaper)
-                    } else if let Some(cube) = cube.take() {
-                        Collector::with_cube(cube)
-                    } else {
-                        return Err(io::Error::from(io::ErrorKind::InvalidData).into());
-                    };
-
-                    coll.push(&rgb)?;
-                    collector = Some(coll);
-                }
+                _ => break parse_rgb(s)?,
             }
+        };
+
+        let Some(mut cube) = cube else {
+            return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+        };
+        // The first sample belongs to the shaper when there is one.
+        let rgbs = shaper.as_mut().map_or(&mut cube.rgbs, |s| &mut s.rgbs);
+        rgbs[..3].copy_from_slice(&first);
+        read_samples(reader, rgbs, 3, &mut line, &mut meta)?;
+        if shaper.is_some() {
+            read_samples(reader, &mut cube.rgbs, 0, &mut line, &mut meta)?;
         }
+        Ok(Self { meta, cube, shaper })
     }
 }
