@@ -213,6 +213,94 @@ mod tests {
     }
 
     #[test]
+    fn input_ranges_follow_their_dimension_not_the_last_size() {
+        let samples = "0 0 0\n1 0.5 0.25\n\
+            0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 0.75\n";
+        let interleaved = "LUT_1D_SIZE 2\nLUT_1D_INPUT_RANGE 0.25 0.75\n\
+            LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 0.125 0.625\n";
+        let sizes_first = "LUT_1D_SIZE 2\nLUT_3D_SIZE 2\n\
+            LUT_1D_INPUT_RANGE 0.25 0.75\nLUT_3D_INPUT_RANGE 0.125 0.625\n";
+        let ranges_swapped = "LUT_1D_SIZE 2\nLUT_3D_SIZE 2\n\
+            LUT_3D_INPUT_RANGE 0.125 0.625\nLUT_1D_INPUT_RANGE 0.25 0.75\n";
+        for header in [interleaved, sizes_first, ranges_swapped] {
+            let source = format!("{header}{samples}");
+            let lut = Lut::parse(&mut source.as_bytes()).unwrap();
+            let (shaper, cube) = (lut.shaper().unwrap(), lut.cube());
+            assert_eq!((shaper.dim(), cube.dim()), (1, 3), "{header}");
+            assert_eq!(shaper.input_range(), Some(&(0.25..=0.75)), "{header}");
+            assert_eq!(cube.input_range(), Some(&(0.125..=0.625)), "{header}");
+            assert_eq!(shaper.raw(), &[0.0, 0.0, 0.0, 1.0, 0.5, 0.25], "{header}");
+            assert_eq!(
+                cube.raw(),
+                &[
+                    0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, //
+                    0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.75,
+                ],
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_single_input_range_leaves_the_other_table_unset() {
+        let samples = "0 0 0\n".repeat(10);
+        for (range, shaper_range, cube_range) in [
+            ("LUT_1D_INPUT_RANGE 0 2", Some(0.0..=2.0), None),
+            ("LUT_3D_INPUT_RANGE 0 2", None, Some(0.0..=2.0)),
+        ] {
+            let source = format!("LUT_1D_SIZE 2\nLUT_3D_SIZE 2\n{range}\n{samples}");
+            let lut = Lut::parse(&mut source.as_bytes()).unwrap();
+            let shaper = lut.shaper().unwrap();
+            assert_eq!(shaper.input_range(), shaper_range.as_ref(), "{range}");
+            assert_eq!(lut.cube().input_range(), cube_range.as_ref(), "{range}");
+        }
+    }
+
+    #[test]
+    fn standalone_tables_keep_their_input_range() {
+        for (dim, count) in [(1, 2), (3, 8)] {
+            let samples = "0 0 0\n".repeat(count);
+            let source = format!("LUT_{dim}D_SIZE 2\nLUT_{dim}D_INPUT_RANGE -0.5 1.5\n{samples}");
+            let lut = Lut::parse(&mut source.as_bytes()).unwrap();
+            assert!(lut.shaper().is_none());
+            assert_eq!(lut.cube().dim(), dim);
+            assert_eq!(lut.cube().input_range(), Some(&(-0.5..=1.5)));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_input_ranges() {
+        let samples = "0 0 0\n".repeat(10);
+        for directive in ["LUT_1D_INPUT_RANGE", "LUT_3D_INPUT_RANGE"] {
+            for value in ["", " ", " 0", " 0 x", " x 1", " 0 1 2"] {
+                let source = format!("LUT_1D_SIZE 2\nLUT_3D_SIZE 2\n{directive}{value}\n{samples}");
+                assert!(
+                    Lut::parse(&mut source.as_bytes()).is_err(),
+                    "{directive}{value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_input_ranges_without_a_declared_table() {
+        let samples = "0 0 0\n".repeat(10);
+        for header in [
+            "LUT_1D_INPUT_RANGE 0 1\nLUT_1D_SIZE 2\n",
+            "LUT_3D_INPUT_RANGE 0 1\nLUT_3D_SIZE 2\n",
+            "LUT_1D_SIZE 2\nLUT_3D_INPUT_RANGE 0 1\n",
+            "LUT_3D_SIZE 2\nLUT_1D_INPUT_RANGE 0 1\n",
+        ] {
+            let source = format!("{header}{samples}");
+            let error = Lut::parse(&mut source.as_bytes()).err().expect(header);
+            assert!(
+                error.to_string().contains("Unexpected input range"),
+                "{header}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn accepts_runs_of_blanks() {
         let source =
             b"DOMAIN_MIN  0 \t0  0\r\nLUT_1D_SIZE \t3\r\nLUT_1D_INPUT_RANGE  0 \t2\r\n\r\n\

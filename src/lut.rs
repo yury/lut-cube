@@ -270,6 +270,9 @@ impl Lut {
                 continue;
             }
             let Some((a, b)) = split_token(s) else {
+                if matches!(s, "LUT_1D_INPUT_RANGE" | "LUT_3D_INPUT_RANGE") {
+                    return Err(format!("missing {s} value").into());
+                }
                 continue;
             };
             match a {
@@ -292,8 +295,11 @@ impl Lut {
                     cube = Some(Cube::three_d(size));
                 }
                 "LUT_1D_INPUT_RANGE" | "LUT_3D_INPUT_RANGE" => {
-                    let Some(c) = cube.as_mut() else {
-                        return Err(format!("Unexpected input range: {line}").into());
+                    // Both sizes may precede both ranges, so match on the dimension.
+                    let dim = if a == "LUT_1D_INPUT_RANGE" { 1 } else { 3 };
+                    let mut tables = cube.iter_mut().chain(shaper.iter_mut());
+                    let Some(c) = tables.find(|c| c.dim == dim) else {
+                        return Err(format!("Unexpected input range: {s}").into());
                     };
                     c.set_input_range(Some(cube::parse_input_range(b)?));
                 }
